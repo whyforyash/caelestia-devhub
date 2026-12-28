@@ -33,9 +33,13 @@ python3 . install --restart
 
 Open the top drawer and select **DevHub**. To defer the restart until your next login, leave out `--restart`.
 
+### Updating from the first release
+
+Run the install command from a fresh checkout or after `git pull --ff-only`. The installer recognizes the two original module files and upgrades them in place. If you edited either file, it stops before writing anything. You can keep using your current copy while you review the changes.
+
 ## How it works
 
-[DevHub.qml](DevHub.qml) draws the tab using Caelestia components. When selected, the tab runs [devhub.py](devhub.py), which uses the signed-in GitHub CLI account to make a read-only GraphQL query. It does not ask for a token or store GitHub credentials.
+[DevHub.qml](DevHub.qml) lays out the calendar, activity list and three metric cards. [GitHubFeed.qml](GitHubFeed.qml) handles refreshes and runs [devhub.py](devhub.py) when the tab opens. The helper makes a read-only GraphQL query using your GitHub CLI session. DevHub doesn’t store GitHub credentials.
 
 The lists show up to 20 public entries each. The issue and pull request lists filter the 30 most recently updated items in each category. Nonpublic titles are filtered out before display and caching. Contribution counts follow GitHub's calendar and can include private activity visible to the signed-in account.
 
@@ -61,4 +65,19 @@ The installer targets the Caelestia 2.6.0 dashboard layout. It stops if it canno
 python3 test_devhub.py -v
 ```
 
-Tests use synthetic data and temporary directories. They cover calendar and streak calculations, privacy filtering, caching, error handling, reversible installation and recovery from a failed restart. The screenshot comes from an isolated Quickshell render. Live GitHub sync still needs verification on a connected desktop.
+The offline tests cover partial calendar weeks, streaks, public activity filtering, caching, error handling, repeated installs and rollback. They use temporary directories and leave your live dashboard alone.
+
+Run `python3 check_live.py` to test your signed-in GitHub account with a temporary cache. The script prints the result without showing account data. The manual **Check DevHub** workflow runs the same checks against the repository owner’s public activity using GitHub’s read-only job token.
+
+### Where to make changes
+
+| If you want to change | Start here |
+| --- | --- |
+| Calendar cells, date labels and hover details | [ContributionCalendar.qml](ContributionCalendar.qml) |
+| Repos, issues and pull requests | [ActivityList.qml](ActivityList.qml) and [ActivityRow.qml](ActivityRow.qml) |
+| The three summary cards | [MetricCard.qml](MetricCard.qml) |
+| Shared buttons, icons and text styles | [HubUi.qml](HubUi.qml) |
+| Contribution counts and the offline cache | [devhub.py](devhub.py) |
+| Dashboard registration and safe removal | [installer.py](installer.py) |
+
+The [qmldir](qmldir) file lists the components Quickshell loads. The installer uses the same list to decide which QML files to copy.

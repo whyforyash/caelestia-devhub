@@ -1,0 +1,7 @@
+ActivityList 1.0 ActivityList.qml
+ActivityRow 1.0 ActivityRow.qml
+ContributionCalendar 1.0 ContributionCalendar.qml
+DevHub 1.0 DevHub.qml
+GitHubFeed 1.0 GitHubFeed.qml
+HubUi 1.0 HubUi.qml
+MetricCard 1.0 MetricCard.qml

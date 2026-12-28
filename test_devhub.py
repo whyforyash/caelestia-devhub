@@ -1,139 +1,230 @@
-"""Offline tests. No GitHub authentication or live shell changes."""
-import datetime as dt
-import json, random, subprocess, tempfile, unittest, runpy, os
+"""Offline checks for the feed and installer. Run with python3 test_devhub.py."""
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from datetime import date, timedelta
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
-import devhub as dh
 
-def example():
-    today = dt.date(2026,12,28)
-    start = today-dt.timedelta(days=364)
-    rng = random.Random(65)
-    weeks = []
-    for index in range(365):
-        day = start + dt.timedelta(days=index)
-        if not weeks or day.weekday() == 6:
-            weeks.append({"contributionDays":[]})
-        value = rng.choice([0,0,0,0,0,1,1,1,2,3,5,7]) if index > 185 else int(index % 3 == 1)
-        if index >= 359:
-            value = [0,4,1,7,2,3][index-359]
-        weeks[-1]["contributionDays"].append(dict(date=day.isoformat(),contributionCount=value,
-                                                contributionLevel=dh.LEVELS[min(4,value)]))
-    def timestamp(minutes):
-        return (dt.datetime.now(dt.timezone.utc)-dt.timedelta(minutes=minutes)).isoformat(timespec="seconds")
-    projects = [
-        ("caelestia-devhub","QML","#44a51c",12,6),
-        ("agent-privacy-lab","Python","#3572a5",137,4),
-        ("packet-journal","Rust","#dea584",1520,3),
-        ("dotfiles","Shell","#89e051",5200,2),
-        ("field-notes","Markdown","#6489cb",12000,1),
-        ("theme-tools","Python","#3572a5",16000,0)]
-    repos = [dict(nameWithOwner="demo/"+n,updatedAt=timestamp(t),stargazerCount=stars,
-                  primaryLanguage=dict(name=lang,color=color)) for n,lang,color,t,stars in projects]
-    def item(title, i, state="OPEN", private=False):
-        return dict(title=title, state=state, number=i, updatedAt=timestamp(i*120),
-                    repository=dict(nameWithOwner="demo/caelestia-devhub",
-                                    visibility="PRIVATE" if private else "PUBLIC"))
-    issues = [item("Use the current theme in the calendar",21),
-              item("Handle very long names and titles without overlapping timestamps",10,"CLOSED"),
-              item("Private card",4,private=True)]
-    pulls = [item("Add offline mode",36,"MERGED"),item("Make date ranges navigable",15)]
-    return dict(data=dict(viewer=dict(login="demo",contributionsCollection=dict(contributionCalendar=dict(weeks=weeks)),
-                                      repositories=dict(nodes=repos),issues=dict(nodes=issues),pullRequests=dict(nodes=pulls))))
+import devhub
+import installer
 
-class TestView(unittest.TestCase):
+
+def week(*counts):
+    # 1 January 2026 was a Thursday. A short first week exercises the leading blanks.
+    return {
+        "contributionDays": [
+            {"date": f"2026-01-0{day}", "contributionCount": count}
+            for day, count in enumerate(counts, 1)
+        ]
+    }
+
+
+def response():
+    return {
+        "data": {
+            "viewer": {
+                "login": "demo",
+                "contributionsCollection": {"contributionCalendar": {"weeks": [week(0, 2, 1)]}},
+                "repositories": {"nodes": []},
+                "issues": {"nodes": []},
+                "pullRequests": {"nodes": []},
+            }
+        }
+    }
+
+
+class CalendarTests(unittest.TestCase):
+    def test_partial_week(self):
+        stats = devhub.calendar([week(0, 2, 1)])
+        recent, earlier = stats["pages"]
+        self.assertEqual(len(recent["cells"]), 182)
+        self.assertEqual(recent["cells"][-7:-3], [None] * 4)
+        self.assertEqual(recent["cells"][-3]["date"], "2026-01-01")
+        self.assertEqual(recent["total"], 3)
+        self.assertEqual(earlier["total"], 0)
+        self.assertEqual(stats["week"], 3)
+        self.assertEqual(stats["active"], 2)
+
+    def test_streak_can_end_yesterday(self):
+        for counts, expected in [((0, 2, 1), 2), ((1, 2, 0), 2), ((1, 0, 0), 0)]:
+            with self.subTest(counts=counts):
+                self.assertEqual(devhub.calendar([week(*counts)])["streak"], expected)
+
+    def test_recent_limits_use_dates_across_weeks(self):
+        start = date(2026, 1, 4)
+        weeks = []
+        for index in range(53):
+            days = [
+                {"date": (start + timedelta(days=index * 7 + i)).isoformat(), "contributionCount": 1}
+                for i in range(7)
+            ]
+            weeks.append({"contributionDays": days})
+        stats = devhub.calendar(weeks)
+        self.assertEqual(stats["active"], 30)
+        self.assertEqual(stats["week"], 7)
+        self.assertEqual([page["total"] for page in stats["pages"]], [182, 182])
+        self.assertEqual(stats["pages"][1]["start"], "2026-01-11")
+
+
+class FeedTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        mock = patch.object(dh, 'CACHE', Path(temp.name)/'cache/snapshot.json')
-        mock.start()
-        self.addCleanup(mock.stop)
+        self.cache = Path(temp.name) / "snapshot.json"
+        cache_patch = patch.object(devhub, "CACHE", self.cache)
+        cache_patch.start()
+        self.addCleanup(cache_patch.stop)
 
-    def test_calendar(self):
-        d=dh.view(example())
-        self.assertEqual(d["streak"],5)
-        self.assertEqual(d["pages"][0]["end"],"2026-12-28")
-        self.assertEqual(d["pages"][0]["cells"][-6]["n"],3)
-        for p in d["pages"]:
-            self.assertEqual(len(p["cells"]),182)
-            self.assertEqual(p["total"], sum(c["n"] for c in p["cells"] if c))
-        self.assertNotIn("Private card",json.dumps(d))
-        self.assertEqual(d["groups"][2][0]["path"],"demo/caelestia-devhub/pull/36")
+    def test_rows_keep_public_items_and_draft_state(self):
+        data = response()
+        user = data["data"]["viewer"]
+        repo = {"nameWithOwner": "demo/code", "visibility": "PUBLIC"}
+        item = {
+            "repository": repo,
+            "title": "Try   the new layout",
+            "state": "OPEN",
+            "number": 9,
+            "updatedAt": "2026-01-01T00:00:00Z",
+        }
+        user["repositories"]["nodes"] = [
+            dict(repo, primaryLanguage=None, stargazerCount=0, updatedAt=item["updatedAt"])
+        ]
+        user["issues"]["nodes"] = [
+            dict(item, title="private title", repository=dict(repo, visibility="PRIVATE")),
+            item,
+        ]
+        user["pullRequests"]["nodes"] = [dict(item, isDraft=True)]
+        repos, issues, pulls = devhub.view(data)["groups"]
+        self.assertEqual(repos[0]["subtitle"], "Repository")
+        self.assertEqual([row["title"] for row in issues], ["Try the new layout"])
+        self.assertEqual(issues[0]["path"], "demo/code/issues/9")
+        self.assertEqual(pulls[0]["path"], "demo/code/pull/9")
+        self.assertEqual(pulls[0]["state"], "DRAFT")
 
-    def test_empty_today(self):
-        d=example()
-        weeks=d["data"]["viewer"]["contributionsCollection"]["contributionCalendar"]["weeks"]
-        weeks[-1]["contributionDays"][-1]["contributionCount"]=0
-        self.assertEqual(dh.view(d)["streak"],4)
-        self.assertGreater(dh.view(d)["active"],0)
-
-    def test_cache_and_offline(self):
-        with patch("subprocess.run",return_value=subprocess.CompletedProcess([],0,json.dumps(example()),"")) as cli:
-            self.assertEqual(dh.load()["status"],"ok")
-            self.assertEqual(dh.load()["status"],"ok")
+    def test_cache_and_offline_refresh(self):
+        reply = subprocess.CompletedProcess([], 0, json.dumps(response()), "")
+        with patch("subprocess.run", return_value=reply) as cli:
+            first = devhub.load()
+            self.assertEqual(first["status"], "ok")
+            self.assertEqual(devhub.load(), first)
             cli.assert_called_once()
-            self.assertEqual(dh.CACHE.stat().st_mode & 0o777,0o600)
-        with patch("subprocess.run",side_effect=subprocess.TimeoutExpired("gh",1)):
-            x=dh.load(True)
-            self.assertEqual(x["status"],"offline")
-            self.assertEqual(x["data"]["login"],"demo")
+        self.assertEqual(self.cache.stat().st_mode & 0o777, 0o600)
+        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("gh", 1)):
+            result = devhub.load(force=True)
+        self.assertEqual(result, {"status": "offline", "data": first["data"]})
 
-    def test_failure(self):
-        with patch("subprocess.run",side_effect=FileNotFoundError()):
-            self.assertEqual(dh.load(),dict(status="missing",data=None))
-        for msg, expected in [("gh auth login","auth"),("rate limit","limited"),("dial tcp","offline"),("","error")]:
-            with patch("subprocess.run",return_value=subprocess.CompletedProcess([],1,"",msg)):
-                self.assertEqual(dh.load()["status"],expected)
-        dh.CACHE.parent.mkdir()
-        dh.CACHE.write_text("broken")
-        self.assertIsNone(dh.read_cache())
-        with patch("subprocess.run",return_value=subprocess.CompletedProcess([],0,'{"errors":[]}',"")):
-            self.assertEqual(dh.load()["status"],"error")
+    def test_cli_errors(self):
+        with patch("subprocess.run", side_effect=FileNotFoundError):
+            self.assertEqual(devhub.load(), {"status": "missing", "data": None})
+        for message, status in [
+            ("gh auth login", "auth"),
+            ("rate limit", "limited"),
+            ("dial tcp", "offline"),
+            ("", "error"),
+        ]:
+            reply = subprocess.CompletedProcess([], 1, "", message)
+            with self.subTest(message=message), patch("subprocess.run", return_value=reply):
+                self.assertEqual(devhub.load()["status"], status)
+
+    def test_bad_cache_and_incomplete_response(self):
+        self.cache.write_text("broken")
+        self.assertIsNone(devhub.read_cache())
+        reply = subprocess.CompletedProcess([], 0, '{"data": null}', "")
+        with patch("subprocess.run", return_value=reply):
+            self.assertEqual(devhub.load(), {"status": "error", "data": None})
 
 
+# Independent of the installer's insertion strings so a wrong anchor fails the test.
+DASHBOARD = """import qs.components
+Item {
+    id: root
+    required property ScreenState screenState
+    readonly property var dashboardTabs: {
+        const allTabs = [
+            { component: notesComponent },
+            {
+                component: performanceComponent,
+                enabled: true
+            }
+        ];
+        return allTabs;
+    }
+    Item {
+        Item {
+            Component {
+                id: performanceComponent
+                Item {}
+            }
+        }
+    }
+}
+"""
 
-class TestInstaller(unittest.TestCase):
+
+class InstallerTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        base = Path(self.temp.name)
-        choices = {"HOME":str(base), "XDG_CONFIG_HOME":str(base/"config"),
-                   "XDG_CACHE_HOME":str(base/"cache"), "XDG_STATE_HOME":str(base/"state")}
-        env = patch.dict(os.environ, choices)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        config = root / "config"
+        env = patch.dict(os.environ, {
+            "XDG_CONFIG_HOME": str(config),
+            "XDG_CACHE_HOME": str(root / "cache"),
+            "XDG_STATE_HOME": str(root / "state"),
+        })
         env.start()
         self.addCleanup(env.stop)
-        self.runner=runpy.run_path(str(Path(__file__).with_name("__main__.py")))
-        self.file=self.runner["TARGET"]
-        self.file.parent.mkdir(parents=True)
-        (self.runner["SHELL"]/"shell.qml").touch()
-        a,b=self.runner["ANCHORS"]
-        # Check edit boundaries separately from the host's Qt installation.
-        self.original=("import qs.components\nid: root\nreadonly property var dashboardTabs:\n"
-                       "required property ScreenState screenState\n// Notes\n"+a[0]+"\n"+b[0]+"\n")
-        self.file.write_text(self.original)
+        shell = config / "quickshell/caelestia"
+        self.dashboard = shell / "modules/dashboard/Content.qml"
+        self.dashboard.parent.mkdir(parents=True)
+        self.module = self.dashboard.parent / "devhub"
+        (shell / "shell.qml").touch()
+        self.dashboard.write_text(DASHBOARD)
 
-    def test_transform(self):
-        transform=self.runner["transform"]
-        added=transform(self.original)
-        self.assertEqual(added,transform(added))
-        self.assertEqual(self.original,transform(added,True))
-        self.assertIn("// Notes",added)
-        self.assertEqual(transform(added+"// later edit",True),self.original+"// later edit")
-        with self.assertRaises(ValueError):
-            transform(added.replace("code","new-icon"))
-        with self.assertRaises(ValueError):
-            transform("unknown layout")
+    def run_installer(self, action, restart=False):
+        with redirect_stdout(StringIO()):
+            installer.run(action, restart)
 
-    def test_restore_on_failure(self):
-        fn=self.runner["main"]
-        fake={"validate":lambda *_:None, "restart":unittest.mock.Mock(side_effect=[RuntimeError("simulation"),None]),
-              "source":lambda name:b"sample"}
-        with patch.dict(fn.__globals__,fake), patch("sys.argv",["test","install","--restart"]), \
-             patch("shutil.which",return_value="dummy"),patch("os.geteuid",return_value=1000), \
-             patch("builtins.print"), self.assertRaises(RuntimeError):
-            fn()
-        self.assertEqual(self.file.read_text(),self.original)
-        self.assertFalse((self.runner["MODULE"]/"DevHub.qml").exists())
+    def test_repeat_install_and_uninstall_keep_other_edits(self):
+        self.run_installer("install")
+        self.run_installer("install")
+        content = self.dashboard.read_text()
+        self.assertEqual(content.count('text: "DevHub"'), 1)
+        self.assertIn("notesComponent", content)
+        self.assertTrue((self.module / "GitHubFeed.qml").exists())
+        self.dashboard.write_text(content + "// added later\n")
+        self.run_installer("uninstall")
+        self.assertEqual(self.dashboard.read_text(), DASHBOARD + "// added later\n")
+        self.assertFalse(self.module.exists())
+
+    def test_unrecognized_layout_and_edited_markers(self):
+        with self.assertRaises(ValueError):
+            installer.transform("unknown layout")
+        modified = installer.transform(DASHBOARD).replace('"code"', '"other"')
+        with self.assertRaises(ValueError):
+            installer.transform(modified, remove=True)
+
+    def test_edited_component_is_preserved(self):
+        self.run_installer("install")
+        card = self.module / "MetricCard.qml"
+        card.write_text("// my changes")
+        with self.assertRaises(ValueError):
+            self.run_installer("uninstall")
+        self.assertEqual(card.read_text(), "// my changes")
+
+    def test_failed_restart_rolls_back_all_files(self):
+        with patch.object(installer, "restart", side_effect=[RuntimeError("failed"), None]):
+            with self.assertRaises(RuntimeError):
+                self.run_installer("install", restart=True)
+        self.assertEqual(self.dashboard.read_text(), DASHBOARD)
+        self.assertEqual(list(self.module.glob("*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()
