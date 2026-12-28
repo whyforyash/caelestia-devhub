@@ -1,0 +1,19 @@
+name: Check DevHub
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: python3 test_devhub.py -v
+      - name: Read public GitHub activity and verify the cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 check_live.py
